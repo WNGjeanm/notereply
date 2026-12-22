@@ -31,4 +31,5 @@ if($Enable){
  }
 }
 Write-Output ('已安装：'+$target)
-Write-Output '重新打开 Obsidian 后，在插件设置中配置 DeepSeek API Key。安装不会覆盖个人数据；首次启用 0.1.17 会将旧话题与附件校验迁移到笔记库 NoteReply 目录，并保留备份。'
+$installedVersion=(Get-Content -LiteralPath (Join-Path $target 'manifest.json') -Raw | ConvertFrom-Json).version
+Write-Output ('版本：'+$installedVersion+'。重新加载 NoteReply 后生效；保留现有配置、密钥、话题与附件。首次安装请在插件设置中配置 API Key。')

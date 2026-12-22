@@ -13,7 +13,7 @@ test('history excludes entire unsatisfied/failed rounds, preserves useful round 
 test('request combines explicit note reference, followup, documents and images at send time',async()=>{
  const current={role:'user',content:'比较',reference:{filePath:'测试.md',text:'选区'},followup:{text:'局部回答'},attachments:[{name:'附件.txt',kind:'text'},{name:'图片.png',kind:'image',mime:'image/png'}]};
  let read=0;const m=await buildMessages(DEFAULTS,[],current,async a=>{read++;return new TextEncoder().encode(a.kind==='text'?'表格数据':'image');});
- assert.equal(read,2);assert.equal(m.length,2);assert.match(m[1].content[0].text,/选区/);assert.match(m[1].content[0].text,/局部回答/);assert.match(m[1].content[1].text,/表格数据/);assert.equal(m[1].content[2].type,'image_url');
+ assert.equal(read,2);assert.equal(m.length,2);assert.match(m[1].content[0].text,/选区/);assert.match(m[1].content[0].text,/局部回答/);assert.match(m[1].content[1].text,/表格数据/);assert.equal(m[1].content.at(-1).type,'image_url');
  assert.deepEqual(requestBody(DEFAULTS,m).thinking,{type:'enabled'});
  await assert.rejects(()=>buildMessages({...DEFAULTS,model:'deepseek-v4-pro'},[],current,async()=>new Uint8Array(1)),/图片需要/);
 });

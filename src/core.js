@@ -39,33 +39,15 @@ function historyRounds(messages, count, maxChars = 60000) {
  }
  return result.flat();
 }
-function textForUser(message) {
+function textForUser(message,renderMaterial=(text)=>text) {
  const parts=[];
- if(message.reference?.text)parts.push(`【笔记选区：${message.reference.filePath}】\n${message.reference.text}\n【选区结束】`);
- if(message.followup?.text)parts.push(`【针对此前回答的追问引用】\n${message.followup.text}\n【引用结束】`);
+ if(message.reference?.text)parts.push(`【${message.reference.mode==='full'?'笔记全文':message.reference.mode==='section'?'笔记章节':'笔记选区'}：${message.reference.filePath}】\n${renderMaterial(message.reference.text,message.reference.filePath,'reference')}\n【选区结束】`);
+ if(message.followup?.text)parts.push(`【针对此前回答的追问引用】\n${renderMaterial(message.followup.text,'追问引用','followup')}\n【引用结束】`);
  if(message.linkReports?.length)parts.push('【本轮内部链接读取结果】\n'+message.linkReports.map(r=>(r.ok?'已实际读取：':'未读取：')+(r.path||r.target)+' · '+r.note).join('\n')+'\n已读取资料作为本条消息的附件提供，请依据资料原文回答；对未读取的文件明确说明原因，不要假定能访问其他文件。\n【读取结果结束】');
  parts.push(message.content || '请分析所附资料。');
  return parts.join('\n\n');
 }
-async function buildMessages(settings, history, current, loadAttachment) {
- const messages=[{role:'system',content:settings.systemPrompt}];let imageBytes=0;
- for(const m of [...history,current]){
-  if(m.role==='assistant'){messages.push({role:'assistant',content:m.content});continue;}
-  const parts=[{type:'text',text:textForUser(m)}];
-  for(const a of m.attachments || []){
-   const loaded=await loadAttachment(a);
-   if(a.kind==='image'){
-    imageBytes+=loaded.byteLength??loaded.length;
-    if(imageBytes>30*1024*1024)throw new Error('本次请求的历史图片与新图片合计过大，请改用最近5轮或开启新话题。');
-    parts.push({type:'image_url',image_url:{url:`data:${a.mime};base64,${toBase64(loaded)}`}});
-   }else parts.push({type:'text',text:`【附件：${a.name}】\n${new TextDecoder().decode(loaded)}\n【附件结束】`});
-  }
-  messages.push({role:'user',content:parts.length===1?parts[0].text:parts});
- }
- if(settings.model!=='deepseek-flash'&&imageBytes)throw new Error('图片需要 deepseek-flash。请在设置中切换模型后重试。');
- if(JSON.stringify(messages).length>42*1024*1024)throw new Error('请求内容过大，请减少附件或开启新话题。');
- return messages;
-}
+async function buildMessages(settings,history,current,loadAttachment,limits){return require('./context').assemble(settings,history,current,loadAttachment,textForUser,limits);}
 function requestBody(settings,messages){return {model:settings.model,messages,stream:true,thinking:{type:settings.deepThink?'enabled':'disabled'}};}
 class SSEParser {
  constructor(onDelta) { this.onDelta=onDelta;this.buffer='';this.done=false;this.finishReason=null; }

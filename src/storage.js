@@ -1,4 +1,5 @@
 const {initialData}=require('./core');
+const {merge,mergeText,equivalent,reconcile}=require('./storage-merge');
 const FORMAT='notereply-storage',ROOT='NoteReply';
 const clone=value=>JSON.parse(JSON.stringify(value));
 function safeRoot(value){if(typeof value!=='string'||!value||/^[\\/]|^[a-z]:/i.test(value)||value.split(/[\\/]/).some(x=>!x||['..','.','.git','.obsidian'].includes(x)))throw Error('对话数据目录无效，未修改任何记录。');return value.replace(/\\/g,'/');}
@@ -7,23 +8,36 @@ function loaded(topic,value=true){Object.defineProperty(topic,'_loaded',{value,w
 function bytes(value){return value instanceof ArrayBuffer?new Uint8Array(value):new Uint8Array(value.buffer||value,value.byteOffset||0,value.byteLength);}
 function equalBytes(a,b){a=bytes(a);b=bytes(b);return a.length===b.length&&a.every((v,i)=>v===b[i]);}
 class TopicStore{
- constructor(plugin){this.plugin=plugin;this.adapter=plugin.app.vault.adapter;this.root=ROOT;this.revisions=new Map();this.dirty=new Set();this.queue=Promise.resolve();this.lastSettings='';this.modified=new Map();}
+ constructor(plugin){this.plugin=plugin;this.adapter=plugin.app.vault.adapter;this.root=ROOT;this.revisions=new Map();this.dirty=new Set();this.queue=Promise.resolve();this.lastSettings='';this.modified=new Map();this.conflictCopies=new Map();this.conflictSequence=0;}
  get indexPath(){return this.root+'/index.json';}
  get attachments(){return this.root+'/attachments';}
  topicPath(id){return this.root+'/topics/'+safeId(id)+'.json';}
  async mkdir(path){const parts=path.split('/');for(let i=1;i<=parts.length;i++){const part=parts.slice(0,i).join('/');if(!await this.adapter.exists(part))await this.adapter.mkdir(part);}}
  async read(path){const text=await this.adapter.read(path);this.revisions.set(path,text);return JSON.parse(text);}
+ async conflict(path,text){
+  const last=this.conflictCopies.get(path);
+  if(!last||last.text!==text){const copy=this.root+'/conflicts/'+path.split('/').pop()+'-'+Date.now()+'-'+(++this.conflictSequence)+'.json';await this.mkdir(this.root+'/conflicts');await this.adapter.write(copy,text);if(await this.adapter.read(copy)!==text)throw Error('文件内容发生变化且本地副本写入失败，请保留当前窗口并检查磁盘。');this.conflictCopies.set(path,{text,copy});}
+  const error=Error('磁盘记录与本次修改存在冲突，未覆盖磁盘文件；本地副本已保存在 '+this.root+'/conflicts。请重新加载后核对；同步软件或其他窗口也可能造成此问题。');error.code='NOTEREPLY_CONFLICT';throw error;
+ }
  async write(path,text){
-  if(this.revisions.get(path)===text)return;
+  if(this.revisions.get(path)===text)return text;
   const exists=await this.adapter.exists(path),previous=exists?await this.adapter.read(path):null;
-  if(exists&&this.revisions.has(path)&&previous!==this.revisions.get(path)){const conflict=this.root+'/conflicts/'+path.split('/').pop()+'-'+Date.now()+'.json';await this.mkdir(this.root+'/conflicts');await this.adapter.write(conflict,text);if(await this.adapter.read(conflict)!==text)throw Error('同步冲突且本地副本写入失败，请保留当前窗口并检查磁盘。');throw Error('对话文件已被其他设备修改，未覆盖远端；本地副本已保存在 NoteReply/conflicts，请重新加载后核对。');}
+  if(exists&&this.revisions.has(path)&&previous!==this.revisions.get(path)){
+   try{if(!path.startsWith(this.root+'/topics/')&&!equivalent(previous,this.revisions.get(path))&&!equivalent(previous,text))return await this.conflict(path,text);text=mergeText(this.revisions.get(path),text,previous);}catch(error){if(error.code==='NOTEREPLY_CONFLICT')throw error;return this.conflict(path,text);}
+  }
   if(exists&&!this.revisions.has(path))throw Error('发现未知的同名对话文件，已停止覆盖：'+path);
+  if(exists&&equivalent(previous,text)){this.revisions.set(path,previous);return previous;}
   await this.mkdir(path.slice(0,path.lastIndexOf('/')));const temp=path+'.pending';
   await this.adapter.write(temp,text);if(await this.adapter.read(temp)!==text)throw Error('对话临时文件校验失败。');
   if(previous!==null){await this.adapter.write(path+'.previous',previous);if(await this.adapter.read(path+'.previous')!==previous)throw Error('备份文件校验失败，未替换原文件。');}
-  try{if(exists)await this.adapter.remove(path);await this.adapter.rename(temp,path);if(await this.adapter.read(path)!==text)throw Error('对话文件校验失败。');}
-  catch(error){if(previous!==null)await this.adapter.write(path,previous);throw error;}
+  // A stable target path avoids delete/rename events being interpreted as a
+  // deletion plus a new competing file by vault sync. Recheck after staging.
+  if((await this.adapter.exists(path)?await this.adapter.read(path):null)!==previous)return this.conflict(path,text);
+  try{await this.adapter.write(path,text);if(await this.adapter.read(path)!==text)return this.conflict(path,text);}
+  catch(error){if(error.code==='NOTEREPLY_CONFLICT')throw error;const current=await this.adapter.exists(path)?await this.adapter.read(path):null;if(previous!==null&&(current===null||current===text))await this.adapter.write(path,previous);throw error;}
+  try{await this.adapter.remove(temp);}catch{/* verified target and .previous remain recoverable */}
   this.revisions.set(path,text);
+  return text;
  }
  async putNew(path,text){if(await this.adapter.exists(path)){if(await this.adapter.read(path)!==text)throw Error('迁移目标已有不同内容，已停止覆盖：'+path);this.revisions.set(path,text);return;}await this.write(path,text);}
  config(data){return {schemaVersion:2,settings:clone(data.settings),secretId:data.secretId,storage:{version:1,root:this.root}};}
@@ -51,7 +65,7 @@ class TopicStore{
  }
  async scanTopics(exclude){
   const folder=this.root+'/topics';if(!await this.adapter.exists(folder))return [];const list=await this.adapter.list(folder),meta=[];
-  for(const path of list.files){if(!path.endsWith('.json'))continue;const id=path.split('/').pop().slice(0,-5);safeId(id);if(exclude.has(id))continue;const topic=await this.read(path);if(topic.id!==id||!Array.isArray(topic.messages))throw Error('发现异常话题文件，未覆盖任何记录。');meta.push({id,title:topic.title,titleCustom:!!topic.titleCustom,createdAt:topic.createdAt,updatedAt:topic.messages.at(-1)?.completedAt||topic.messages.at(-1)?.createdAt||topic.createdAt});}return meta;
+  for(const path of list.files){if(!path.endsWith('.json'))continue;const id=path.split('/').pop().slice(0,-5);if(!/^[-\w]{1,100}$/.test(id)||exclude.has(id))continue;const raw=await this.adapter.read(path),topic=JSON.parse(raw);if(topic.id!==id)continue;if(!Array.isArray(topic.messages))throw Error('发现异常话题文件，未覆盖任何记录。');this.revisions.set(path,raw);meta.push({id,title:topic.title,titleCustom:!!topic.titleCustom,createdAt:topic.createdAt,updatedAt:topic.messages.at(-1)?.completedAt||topic.messages.at(-1)?.createdAt||topic.createdAt});}return meta;
  }
  async loadTopic(data,id){const topic=data.topics.find(t=>t.id===id);if(!topic)throw Error('找不到话题。');if(topic._loaded!==false)return topic;
   let payload;const path=this.topicPath(id);try{payload=await this.read(path);}catch(error){const backup=path+'.previous';if(!await this.adapter.exists(backup))throw Error('无法读取话题，已保留原文件，请从备份恢复。');payload=JSON.parse(await this.adapter.read(backup));if(payload.id!==id)throw error;await this.adapter.write(path,JSON.stringify(payload));this.revisions.set(path,JSON.stringify(payload));}
@@ -77,7 +91,7 @@ class TopicStore{
  save(data,ids=[]){for(const id of ids)if(id)this.dirty.add(id);this.queue=this.queue.catch(()=>{}).then(()=>this.flush(data));return this.queue;}
  async flush(data){
   const pending=[...this.dirty];this.dirty.clear();try{
-   for(const id of pending){const t=data.topics.find(t=>t.id===id);if(!t||t._loaded===false)continue;loaded(t);const text=JSON.stringify(t);if(this.revisions.get(this.topicPath(id))!==text){await this.write(this.topicPath(id),text);this.modified.set(id,t.messages.at(-1)?.completedAt||t.messages.at(-1)?.createdAt||this.modified.get(id)||t.createdAt);}}
+   for(const id of pending){const t=data.topics.find(t=>t.id===id);if(!t||t._loaded===false)continue;loaded(t);const text=JSON.stringify(t);if(this.revisions.get(this.topicPath(id))!==text){const written=await this.write(this.topicPath(id),text);if(written!==text){let combined;try{combined=merge(JSON.parse(text),JSON.parse(JSON.stringify(t)),JSON.parse(written));}catch{return await this.conflict(this.topicPath(id),JSON.stringify(t));}reconcile(t,combined);if(!equivalent(JSON.stringify(t),written))this.dirty.add(id);}this.modified.set(id,t.messages.at(-1)?.completedAt||t.messages.at(-1)?.createdAt||this.modified.get(id)||t.createdAt);}}
    const wanted=new Set(data.topics.map(t=>t.id));for(const path of [...this.revisions.keys()])if(path.startsWith(this.root+'/topics/')&&path.endsWith('.json')){const id=path.slice((this.root+'/topics/').length,-5);if(!wanted.has(id)&&await this.adapter.exists(path)){await this.mkdir(this.root+'/trash');await this.adapter.rename(path,this.root+'/trash/'+id+'-'+Date.now()+'.json');this.revisions.delete(path);}}
    await this.write(this.indexPath,JSON.stringify(this.index(data)));await this.saveConfig(data);
   }catch(error){for(const id of pending)this.dirty.add(id);throw error;}

@@ -28,5 +28,5 @@ test('native timeout rejects and does not publish delayed content',async()=>{
 });
 test('portable binary encoding and image request construction work without Node Buffer',async()=>{
  const {toBase64,fromBase64}=require('../src/portable');const bytes=Uint8Array.from([0,1,128,255]);assert.equal(toBase64(bytes),'AAGA/w==');assert.deepEqual(fromBase64(toBase64(bytes)),bytes);assert.equal(toBase64(bytes.buffer),'AAGA/w==');
- const messages=await buildMessages(DEFAULTS,[],{role:'user',content:'分析',attachments:[{kind:'image',name:'图.png',mime:'image/png'}]},async()=>bytes.buffer);assert.equal(messages[1].content[1].image_url.url,'data:image/png;base64,AAGA/w==');
+ const messages=await buildMessages(DEFAULTS,[],{role:'user',content:'分析',attachments:[{kind:'image',name:'图.png',mime:'image/png'}]},async()=>bytes.buffer);assert.equal(messages[1].content.find(p=>p.type==='image_url').image_url.url,'data:image/png;base64,AAGA/w==');
 });

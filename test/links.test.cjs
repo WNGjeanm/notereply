@@ -39,3 +39,8 @@ test('explicit @ file keeps exact vault path including hash and percent, ahead o
  const user={content:'分析 @[[其他/100%#设计.md]]',attachments:[]};await resolveMessageLinks(plugin,user,{defaultView:{DOMParser}});
  assert.deepEqual(reads,[path]);assert.equal(user.linkReports[0].ok,true);assert([...store.values()].some(s=>s.includes('明确选择的文件正文')));
 });
+
+test('a full live editor snapshot is not read again as a stale on-disk @ attachment',async()=>{
+ const {plugin,reads}=mock(),user={role:'user',content:'分析 @[[notes/资料.md]]',sourcePath:'notes/资料.md',reference:{mode:'full',filePath:'notes/资料.md',text:'编辑器中最新的正文'},attachments:[]};
+ await resolveMessageLinks(plugin,user,{defaultView:{DOMParser}});assert.equal(reads.length,0);assert.equal(user.attachments.length,0);assert.equal(user.reference.text,'编辑器中最新的正文');
+});

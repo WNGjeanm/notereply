@@ -6,8 +6,11 @@ const {id,topic,normalizeData,historyRounds,buildMessages,requestBody,streamComp
 const {Attachments}=require('./attachments');
 const {TopicStore}=require('./storage');
 const {resolveMessageLinks}=require('./links');
+const {allowedPath}=require('./links');
+const {extractWhole,sections,MAX_WHOLE_CHARS}=require('./whole-note');
+const {createEditPlan,applyEditPlan}=require('./edit-plan');
 const {selectedTableText,selectionText}=require('./selection');
-const {VIEW_TYPE,READING_VIEW_TYPE,ChatView,ReadingView,AISettings,ConfirmModal,RenameTopicModal,el,button}=require('./ui');
+const {VIEW_TYPE,READING_VIEW_TYPE,ChatView,ReadingView,AISettings,ConfirmModal,RenameTopicModal,ReplacementModal,SectionModal,el,button}=require('./ui');
 
 class JeanmkAIPlugin extends Plugin{
  async onload(){
@@ -20,7 +23,8 @@ class JeanmkAIPlugin extends Plugin{
   this.addCommand({id:'open-chat',name:'打开 AI 对话',callback:()=>this.openChat()});
   this.addCommand({id:'ask-selection',name:'使用选中文字提问',editorCallback:(editor,info)=>{this.capture(editor,info.file,info);this.openChat();}});
   this.addCommand({id:'new-topic',name:'开启新话题',callback:()=>this.newTopic()});
-  this.registerEvent(this.app.workspace.on('editor-menu',(menu,editor,info)=>{if(editor.getSelection())menu.addItem(item=>item.setTitle('使用选中文字提问').setIcon('messages-square').onClick(()=>{this.capture(editor,info.file,info);this.openChat();}));}));
+  this.addCommand({id:'ask-current-note',name:'针对当前笔记全文提问',callback:()=>this.askCurrentNote()});
+  this.registerEvent(this.app.workspace.on('editor-menu',(menu,editor,info)=>{if(editor.getSelection())menu.addItem(item=>item.setTitle('使用选中文字提问').setIcon('messages-square').onClick(()=>{this.capture(editor,info.file,info);this.openChat();}));if(info.file?.extension==='md')menu.addItem(item=>item.setTitle('针对当前笔记全文提问').setIcon('file-text').onClick(()=>this.askCurrentNote(info.file.path)));}));
   this.registerEvent(this.app.workspace.on('active-leaf-change',leaf=>{if(leaf?.view instanceof MarkdownView)this.capture(leaf.view.editor,leaf.view.file,leaf.view);this.refreshHeaders();}));
   this.registerEvent(this.app.workspace.on('layout-change',()=>this.refreshHeaders()));
   this.registerEvent(this.app.vault.on('rename',(file,old)=>this.renameSource(file,old).catch(e=>new Notice(errorMessage(e)))));
@@ -47,7 +51,7 @@ class JeanmkAIPlugin extends Plugin{
  scheduleSave(){this.store.dirty.add(this.data.activeTopicId);clearTimeout(this.saveTimer);this.saveTimer=setTimeout(()=>this.save([]).catch(()=>{}),800);}
  save(topicIds=[this.data?.activeTopicId]){
   if(!this.data)return Promise.resolve();clearTimeout(this.saveTimer);
-  const promise=this.store.save(this.data,topicIds);promise.catch(error=>{if(!this.unloading)new Notice('对话保存失败：'+errorMessage(error),8000);});return promise;
+  const promise=this.store.save(this.data,topicIds);promise.catch(error=>{const now=Date.now(),text=errorMessage(error);if(!this.unloading&&(this.lastSaveError!==text||now-(this.lastSaveErrorAt||0)>15000)){this.lastSaveError=text;this.lastSaveErrorAt=now;new Notice('对话保存失败：'+text,8000);}});return promise;
  }
  apiKey(){return this.app.secretStorage?.getSecret(this.data.secretId)||'';}
  setApiKey(value){if(!this.app.secretStorage)throw new Error('当前 Obsidian 不支持 SecretStorage，请升级到1.11.4或以上版本。');this.app.secretStorage.setSecret(this.data.secretId,value);this.save();}
@@ -98,8 +102,23 @@ class JeanmkAIPlugin extends Plugin{
   const signature=ref.filePath+'|'+JSON.stringify(ref.from)+'|'+ref.text;
   if(signature===this.lastSelection&&this.draft().reference?.filePath===ref.filePath&&this.draft().reference?.text===ref.text)return;this.lastSelection=signature;
   if(ref.text.length>80000){new Notice('选区超过8万字，请缩小选区后提问。');return;}
-  this.draft().reference=ref;this.scheduleSave();this.notify('draft');
+  this.draft().reference=ref;this.draft().wholeNote=null;this.scheduleSave();this.notify('draft');
  }
+ async wholeNoteText(filePath){
+  if(!allowedPath(filePath,this.app.vault.configDir)||filePath===this.store.root||filePath.startsWith(this.store.root+'/'))throw Error('请选择普通 Markdown 笔记。');
+  const view=this.app.workspace.getLeavesOfType('markdown').map(l=>l.view).find(v=>v instanceof MarkdownView&&v.file?.path===filePath&&v.getMode()==='source');
+  if(view?.editor?.getValue)return view.editor.getValue();
+  const file=this.app.vault.getAbstractFileByPath(filePath);if(!file||file.extension!=='md')throw Error('找不到所引用的 Markdown 笔记，请重新选择。');if(file.stat?.size>15*1024*1024)throw Error('当前笔记超过15MB，请拆分后提问。');
+  return this.app.vault.read?this.app.vault.read(file):this.app.vault.cachedRead(file);
+ }
+ async addWholeNote(filePath){
+  const active=this.app.workspace.getActiveViewOfType(MarkdownView);filePath=filePath||active?.file?.path||this.currentTarget()?.filePath||this.app.workspace.getActiveFile?.()?.path;
+  if(!filePath)throw Error('请先打开要提问的 Markdown 笔记。');const t=this.activeTopic(),draft=this.draft(t),text=await this.wholeNoteText(filePath);let section;
+  if(text.length>MAX_WHOLE_CHARS){section=await new SectionModal(this.app,sections(text),MAX_WHOLE_CHARS).openResult();if(!section)return false;}
+  if(this.activeTopic()!==t||this.draft(t)!==draft)throw Error('话题或草稿已变化，请重新添加当前笔记。');
+  extractWhole(text,section?{sectionKey:section.key}:null);draft.wholeNote={filePath,...(section?{sectionKey:section.key,sectionLabel:section.label}:{})};draft.reference=null;this.lastSelection='';await this.save([t.id]);this.notify('draft');return true;
+ }
+ async askCurrentNote(filePath){try{if(await this.addWholeNote(filePath)!==false)await this.openChat();}catch(e){new Notice(errorMessage(e),8000);}}
  currentTarget(){
   const t=this.lastEditor;if(!t)return null;
   if(t.view instanceof MarkdownView&&(!t.view.containerEl.isConnected||t.view.file?.path!==t.filePath))return null;
@@ -109,7 +128,7 @@ class JeanmkAIPlugin extends Plugin{
   if([file.path,old].some(path=>path===this.store.root||path.startsWith(this.store.root+'/')||path.startsWith(this.app.vault.configDir+'/')))return;
   const remap=value=>value===old?file.path:value?.startsWith(old+'/')?file.path+value.slice(old.length):value;
   if(this.lastEditor)this.lastEditor.filePath=remap(this.lastEditor.filePath);
-  for(const t of this.data.topics){await this.store.loadTopic(this.data,t.id);this.store.dirty.add(t.id);for(const m of [...t.messages,t.draft||{}]){if(m.reference)m.reference.filePath=remap(m.reference.filePath);if(m.sourcePath)m.sourcePath=remap(m.sourcePath);}}
+  for(const t of this.data.topics){await this.store.loadTopic(this.data,t.id);this.store.dirty.add(t.id);for(const m of [...t.messages,t.draft||{}]){if(m.reference)m.reference.filePath=remap(m.reference.filePath);if(m.wholeNote)m.wholeNote.filePath=remap(m.wholeNote.filePath);if(m.sourcePath)m.sourcePath=remap(m.sourcePath);}}
   this.scheduleSave();this.notify('target');
  }
  async newTopic(){if(this.busy){this.stop();await this.running;}const t=topic();this.data.topics.push(t);this.data.activeTopicId=t.id;this.lastSelection='';this.selectedBubble=null;await this.save();await this.openChat();this.notify('topics');}
@@ -142,13 +161,15 @@ class JeanmkAIPlugin extends Plugin{
   return '';
  }
  async send(){
-  if(this.busy||this.switchingTopic)return;
+  if(this.busy||this.switchingTopic||this.preparingSend)return;
   const apiKey=this.apiKey();if(!apiKey){new Notice('请先在插件设置中配置 DeepSeek API Key。');this.openSettings();return;}
   const t=this.activeTopic(),draft=this.draft(t);
-  if(!draft.text.trim()&&!draft.reference&&!draft.followup&&!draft.attachments.length)return;
-  const user={id:id(),role:'user',content:draft.text.trim()||'请分析所引用的内容和附件。',createdAt:new Date().toISOString(),sourcePath:draft.reference?.filePath||this.currentTarget()?.filePath||'',reference:draft.reference?JSON.parse(JSON.stringify(draft.reference)):null,followup:draft.followup?{...draft.followup}:null,attachments:[...draft.attachments]};
+  if(!draft.text.trim()&&!draft.reference&&!draft.wholeNote&&!draft.followup&&!draft.attachments.length)return;
+  let reference=draft.reference?JSON.parse(JSON.stringify(draft.reference)):null;
+  if(draft.wholeNote){this.preparingSend=true;this.notify('preparing');try{const choice={...draft.wholeNote},text=await this.wholeNoteText(choice.filePath);if(t!==this.activeTopic()||this.draft(t)!==draft||JSON.stringify(choice)!==JSON.stringify(draft.wholeNote))throw Error('话题或引用已变化，请重新发送。');reference={filePath:choice.filePath,mode:choice.sectionKey?'section':'full',text:extractWhole(text,choice),readOnly:true};}finally{this.preparingSend=false;this.notify('preparing');}}
+  const user={id:id(),role:'user',content:draft.text.trim()||'请分析所引用的内容和附件。',createdAt:new Date().toISOString(),sourcePath:reference?.filePath||this.currentTarget()?.filePath||'',reference,followup:draft.followup?{...draft.followup}:null,attachments:[...draft.attachments]};
   if(t.messages.length===0&&!t.titleCustom)t.title=user.content.replace(/\s+/g,' ').slice(0,28);
-  const history=historyRounds(t.messages,this.data.settings.historyRounds);t.messages.push(user);t.draft={text:'',reference:null,followup:null,attachments:[]};
+  const history=historyRounds(t.messages,this.data.settings.historyRounds,Infinity);t.messages.push(user);t.draft={text:'',reference:null,wholeNote:null,followup:null,attachments:[]};
   this.notify('draft');this.notify('topics');return this.generate(t,user,history,apiKey);
  }
  async generate(t,user,history,apiKey){
@@ -162,12 +183,13 @@ class JeanmkAIPlugin extends Plugin{
     const linkDoc=this.app.workspace.getLeavesOfType(VIEW_TYPE)[0]?.view.contentEl?.ownerDocument||(typeof document!=='undefined'?document:null);
     await resolveMessageLinks(this,user,linkDoc,this.controller.signal);message.readingLinks=false;await this.save([t.id]);this.notify('links');
     const messages=await buildMessages(settings,history,user,a=>this.attachments.load(a));
+    user.contextInfo=messages.contextInfo;await this.save([t.id]);this.notify('materials');
     const result=await streamCompletion({requestUrl,preferNative:!!Platform.isMobile,onTransport:()=>{if(!this.nativeNoticeShown){this.nativeNoticeShown=true;new Notice('当前环境使用兼容请求，回答生成完成后显示。',6000);}},apiKey,body:requestBody(settings,messages),signal:this.controller.signal,onDelta:delta=>{message.content+=delta.content;message.reasoning+=delta.reasoning;this.notifyStream();}});
     message.status='done';message.completedAt=new Date().toISOString();
     if(result.finishReason==='length')message.warning='已达到模型输出上限，回答可能未完成，可继续追问。';
     if(!message.content)throw new Error('模型没有返回回答正文，请重试。');
    }catch(e){message.status=e.name==='AbortError'?'stopped':'error';message.error=errorMessage(e);}
-   finally{clearTimeout(this.checkpointTimer);this.checkpointTimer=null;message.readingLinks=false;this.busy=false;this.controller=null;clearTimeout(this.notifyTimer);this.notifyTimer=null;await this.save([t.id]);this.notify('message');}
+   finally{clearTimeout(this.checkpointTimer);this.checkpointTimer=null;message.readingLinks=false;this.busy=false;this.controller=null;clearTimeout(this.notifyTimer);this.notifyTimer=null;try{await this.save([t.id]);}catch(e){message.storageError=errorMessage(e);}finally{this.notify('message');}}
   })();return this.running;
  }
  stop(){this.controller?.abort();}
@@ -177,7 +199,7 @@ class JeanmkAIPlugin extends Plugin{
   const index=t.messages.findIndex(m=>m.id===message.id),user=t.messages.find(m=>m.id===message.replyTo);if(!user)return;
   // Keep the previous attempt visible but exclude it from future automatic context.
   message.bad=true;
-  const history=historyRounds(t.messages.slice(0,t.messages.findIndex(m=>m.id===user.id)),this.data.settings.historyRounds);
+  const history=historyRounds(t.messages.slice(0,t.messages.findIndex(m=>m.id===user.id)),this.data.settings.historyRounds,Infinity);
   // Insert a new user/answer round so history remains well formed even after retrying old answers.
   const retryUser={...JSON.parse(JSON.stringify(user)),id:id(),createdAt:new Date().toISOString(),retryOf:user.id};t.messages.push(retryUser);
   this.data.activeTopicId=t.id;this.notify('topic');return this.generate(t,retryUser,history,apiKey);
@@ -190,13 +212,18 @@ class JeanmkAIPlugin extends Plugin{
    if(!view){await this.app.workspace.openLinkText(reference.filePath,'',false);throw new Error('已打开来源笔记，请确认内容后再次点击“替换”。');}
    if(view.getMode()!=='source')throw new Error('请先把来源笔记切换到编辑模式，再执行替换。');
    if(!selectionMatches(view.editor,reference))throw new Error('原选区内容或位置已变化，请重新选取原文后提问。');
-   view.editor.replaceRange(message.content,reference.from,reference.to);new Notice('已替换原选区，可使用 Ctrl/Cmd+Z 撤销。');
+   const plan=createEditPlan(message);return new ReplacementModal(this.app,plan,()=>this.applyReplacement(plan)).openResult();
   }else{
    const target=this.currentTarget();if(!target)throw new Error('请先点击目标 Markdown 笔记，设置光标后再插入。');
    if(target.view instanceof MarkdownView&&target.view.getMode()!=='source')throw new Error('请先将目标笔记切换到编辑模式。');
    // Re-read that editor's cursor at action time rather than using a stale send-time offset.
    const cursor=target.editor.getCursor('head');target.editor.replaceRange(message.content,cursor);new Notice('已按 Markdown 插入 '+target.filePath+'，可撤销。');
   }
+ }
+ applyReplacement(plan){
+  const view=this.app.workspace.getLeavesOfType('markdown').map(l=>l.view).find(v=>v instanceof MarkdownView&&v.file?.path===plan.filePath);
+  if(!view||view.getMode()!=='source')throw Error('来源笔记已关闭或不在编辑模式，未替换任何内容。');
+  applyEditPlan(view.editor,plan);new Notice('已替换原选区，可使用 Ctrl/Cmd+Z 撤销。');return true;
  }
  async renameTopic(topicId,title){
   let target=this.data.topics.find(t=>t.id===topicId);if(!target)return;

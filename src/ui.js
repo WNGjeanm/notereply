@@ -5,6 +5,8 @@ const {selectionText}=require('./selection');
 const {enhanceBlocks}=require('./blocks');
 const {MentionInput,renderMentionText}=require('./mention-input');
 const {TopicPicker}=require('./topic-picker');
+const {extractLinks}=require('./links');
+const {lineDiff}=require('./edit-plan');
 const VIEW_TYPE='jeanmk-ai-chat',READING_VIEW_TYPE='jeanmk-ai-reading';
 let logLabelSequence=0;
 function el(doc,tag,cls,text){const n=doc.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;}
@@ -44,6 +46,31 @@ class RenameTopicModal extends Modal{
   const submit=()=>{const name=this.input.value.replace(/\s+/g,' ').trim();if(!name||name.length>80){error.textContent='请输入1到80个字符的话题名称。';this.input.focus();return;}this.resolve?.(name);this.resolve=null;this.close();};
   this.input.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.isComposing&&e.keyCode!==229){e.preventDefault();submit();}});
   const actions=el(d,'div','jm-modal-actions');this.contentEl.appendChild(actions);button(actions,'取消',()=>this.close());button(actions,'保存',submit,'jm-rename-save');setTimeout(()=>{this.input.focus();this.input.select();},0);
+ }
+ onClose(){this.resolve?.(null);this.resolve=null;this.contentEl.empty();}
+}
+class ReplacementModal extends Modal{
+ constructor(app,plan,apply){super(app);this.plan=plan;this.apply=apply;}
+ openResult(){return new Promise(resolve=>{this.resolve=resolve;this.open();});}
+ onOpen(){
+  this.modalEl.classList.add('jm-diff-modal');this.titleEl.textContent='替换前差异预览';const d=this.contentEl.ownerDocument;
+  this.contentEl.appendChild(el(d,'p','jm-diff-path',this.plan.filePath+' · 红色为删除，绿色为新增；确认后仅替换原选区。'));
+  const grid=el(d,'div','jm-diff-grid'),left=el(d,'section','jm-diff-pane'),right=el(d,'section','jm-diff-pane');grid.append(left,right);this.contentEl.appendChild(grid);
+  left.appendChild(el(d,'h3','','原文'));right.appendChild(el(d,'h3','','修改后'));const oldText=el(d,'pre','jm-diff-text'),newText=el(d,'pre','jm-diff-text');left.appendChild(oldText);right.appendChild(newText);
+  for(const op of lineDiff(this.plan.expectedText,this.plan.newText)){if(op.type!=='add')oldText.appendChild(el(d,'span','jm-diff-line '+(op.type==='remove'?'is-remove':''),op.text+'\n'));if(op.type!=='remove')newText.appendChild(el(d,'span','jm-diff-line '+(op.type==='add'?'is-add':''),op.text+'\n'));}
+  this.error=el(d,'div','jm-diff-error');this.error.setAttribute('role','alert');this.contentEl.appendChild(this.error);const actions=el(d,'div','jm-modal-actions');this.contentEl.appendChild(actions);
+  button(actions,'取消',()=>this.close());this.confirmButton=button(actions,'确认替换',async()=>{this.confirmButton.disabled=true;try{this.apply();this.resolve?.(true);this.resolve=null;this.close();}catch(e){this.error.textContent=errorMessage(e);this.confirmButton.disabled=false;}},'jm-diff-confirm');
+ }
+ onClose(){this.resolve?.(false);this.resolve=null;this.contentEl.empty();}
+}
+class SectionModal extends Modal{
+ constructor(app,items,limit){super(app);this.items=items;this.limit=limit;}
+ openResult(){return new Promise(resolve=>{this.resolve=resolve;this.open();});}
+ onOpen(){
+  this.titleEl.textContent='笔记较长，请选择章节';const d=this.contentEl.ownerDocument;this.contentEl.appendChild(el(d,'p','','全文超过10万字符，正文未截断。请选择一个较小章节，发送时会读取它的最新内容。'));
+  const list=el(d,'div','jm-section-list');this.contentEl.appendChild(list);const counts=new Map();for(const s of this.items)counts.set(s.key,(counts.get(s.key)||0)+1);
+  for(const item of this.items){const b=button(list,item.label+' · '+item.text.length.toLocaleString()+'字符',()=>{this.resolve?.({key:item.key,label:item.label});this.resolve=null;this.close();});b.disabled=item.text.length>this.limit||counts.get(item.key)!==1;if(counts.get(item.key)!==1)b.textContent+='（同名，请先区分标题）';}
+  if(!this.items.length)this.contentEl.appendChild(el(d,'p','','未找到 Markdown 标题，请先划选需要分析的内容，或为笔记添加标题。'));button(this.contentEl,'取消',()=>this.close());
  }
  onClose(){this.resolve?.(null);this.resolve=null;this.contentEl.empty();}
 }
@@ -117,14 +144,16 @@ class ChatView extends ItemView{
   this.targetPath=el(d,'span','jm-target-path');targetHeading.appendChild(this.targetPath);
   this.references=el(d,'div','jm-references');this.targetRow.appendChild(this.references);
   this.attachments=el(d,'div','jm-attachments');this.composer.appendChild(this.attachments);
+  this.materials=el(d,'details','jm-materials');this.composer.appendChild(this.materials);
   this.inputBox=el(d,'div','jm-input-box');this.composer.appendChild(this.inputBox);
   const inputLabel=el(d,'span','jm-sr-only','提问输入框');inputLabel.id='jm-chat-input-label-'+logLabelSequence;this.inputBox.appendChild(inputLabel);
-  this.mentionInput=new MentionInput(this,{labelId:inputLabel.id,onInput:()=>{p.draft().text=this.input.value;p.scheduleSave();this.resizeInput();this.updateSend();},onSend:()=>this.send(),onFiles:files=>this.addFiles(files)});this.input=this.mentionInput.el;this.inputBox.appendChild(this.input);
+  this.mentionInput=new MentionInput(this,{labelId:inputLabel.id,onInput:()=>{p.draft().text=this.input.value;p.scheduleSave();this.resizeInput();this.renderMaterials();this.updateSend();},onSend:()=>this.send(),onFiles:files=>this.addFiles(files)});this.input=this.mentionInput.el;this.inputBox.appendChild(this.input);
   this.root.addEventListener('dragover',e=>{if(e.dataTransfer?.types.includes('Files')){e.preventDefault();this.composer.addClass('jm-drag-over');}});
   this.root.addEventListener('dragleave',()=>this.composer.removeClass('jm-drag-over'));
   this.root.addEventListener('drop',e=>{this.composer.removeClass('jm-drag-over');if(e.dataTransfer?.files?.length){e.preventDefault();this.addFiles(Array.from(e.dataTransfer.files));}});
   const tools=el(d,'div','jm-composer-tools');this.inputBox.appendChild(tools);
   button(tools,'＋ 附件',()=>this.pickFiles(),'jm-subtle');button(tools,'截图',()=>{if(Platform.isMobile){new Notice('请使用系统截图，然后选择截图图片。');this.pickFiles();}else new ScreenshotModal(p,files=>this.addFiles(files)).open();},'jm-subtle');
+  this.wholeNoteButton=button(tools,'当前笔记',()=>p.addWholeNote(),'jm-subtle jm-whole-note-button');this.wholeNoteButton.setAttribute('aria-label','引用当前笔记全文');
   const thinking=el(d,'label','jm-thinking-toggle');this.thinkingCheck=el(d,'input');this.thinkingCheck.type='checkbox';thinking.appendChild(this.thinkingCheck);thinking.appendChild(d.createTextNode('深度思考'));tools.appendChild(thinking);
   this.thinkingCheck.addEventListener('change',()=>{p.data.settings.deepThink=this.thinkingCheck.checked;p.save();p.notify('settings');});
   this.sendButton=button(tools,'发送 ↑',()=>p.busy?p.stop():this.send(),'jm-send');
@@ -138,7 +167,7 @@ class ChatView extends ItemView{
   const p=this.plugin,t=p.activeTopic(),s=p.data.settings,d=this.root.ownerDocument;
   if(type==='stream'){const latest=t.messages.at(-1),card=latest&&this.cards.get(latest.id);if(card&&latest.role==='assistant')this.updateCard(card,latest);this.scrollBottom();return;}
   this.root.style.setProperty('--jm-bubble-size',s.bubbleFontSize+'px');this.root.style.setProperty('--jm-input-size',s.inputFontSize+'px');this.root.style.setProperty('--jm-user-lines',String(s.userCollapseLines));
-  this.topicPicker.refresh();this.topicPicker.trigger.disabled=!!p.switchingTopic;this.topicPicker.trigger.setAttribute('aria-busy',String(!!p.switchingTopic));this.newTopicButton.disabled=!!p.switchingTopic;this.input.contentEditable=p.switchingTopic?'false':'true';
+  this.topicPicker.refresh();this.topicPicker.trigger.disabled=!!(p.switchingTopic||p.preparingSend);this.topicPicker.trigger.setAttribute('aria-busy',String(!!p.switchingTopic));this.newTopicButton.disabled=!!(p.switchingTopic||p.preparingSend);this.input.contentEditable=p.switchingTopic||p.preparingSend?'false':'true';this.wholeNoteButton.disabled=!!(p.switchingTopic||p.preparingSend);
   const topicChanged=this.topicId!==t.id;
   if(topicChanged||type==='history'){
    for(const card of this.cards.values())this.removeChild(card.component);this.cards.clear();this.list.replaceChildren();this.topicId=t.id;this.atBottom=true;
@@ -153,7 +182,7 @@ class ChatView extends ItemView{
   this.thinkingCheck.checked=s.deepThink;
   const target=p.currentTarget();this.targetPath.textContent=target?target.filePath.split('/').pop():'请先打开 Markdown 笔记';
   this.targetPath.title=target?`写回至：${target.filePath}`:'请在笔记中设置光标';
-  this.targetRow.classList.toggle('has-reference',!!(p.draft().reference?.text||p.draft().followup?.text));
+  this.targetRow.classList.toggle('has-reference',!!(p.draft().reference?.text||p.draft().wholeNote||p.draft().followup?.text));
   this.historyNavigator.refresh();this.updateSend();this.scrollButton.hidden=this.atBottom;this.scrollBottom();
  }
  makeCard(m){
@@ -162,7 +191,7 @@ class ChatView extends ItemView{
   const meta=el(d,'div','jm-message-meta');root.appendChild(meta);meta.appendChild(el(d,'strong','',m.role==='user'?'你':'DeepSeek'));
   const time=el(d,'time','',new Date(m.createdAt).toLocaleString('zh-CN',{hour12:false}));time.dateTime=m.createdAt;meta.appendChild(time);
   const refs=el(d,'div','jm-message-refs');root.appendChild(refs);const linkInfo=el(d,'div','jm-link-info');refs.appendChild(linkInfo);
-  if(m.reference)refs.appendChild(el(d,'div','jm-reference-summary',`引用 · ${m.reference.filePath}`));
+  if(m.reference)refs.appendChild(el(d,'div','jm-reference-summary',`${m.reference.mode==='full'?'全文':m.reference.mode==='section'?'章节':'引用'} · ${m.reference.filePath}`));
   if(m.followup)refs.appendChild(el(d,'div','jm-reference-summary','追问 · '+m.followup.text.slice(0,90)));
   for(const a of m.attachments||[])button(refs,(a.kind==='image'?'▧ ':'▤ ')+a.name,()=>this.plugin.previewAttachment(a),'jm-file-chip');
   let thinking,thinkingBody;
@@ -186,10 +215,11 @@ class ChatView extends ItemView{
   }
   renderMentionText(body,m.content);
   if(m.content?.length>400||m.content?.split('\n').length>this.plugin.data.settings.userCollapseLines){body.addClass('jm-collapsed');const expand=button(actions,'展开消息',()=>{body.classList.toggle('jm-collapsed');expand.textContent=body.hasClass('jm-collapsed')?'展开消息':'收起消息';});}
-  if(!actions.childElementCount)actions.remove();return {root,component,body,status,linkInfo};
+  if(!actions.childElementCount)actions.remove();const contextInfo=el(d,'details','jm-context-info');refs.appendChild(contextInfo);return {root,component,body,status,linkInfo,contextInfo};
  }
  updateCard(c,m){
   if(m.role!=='assistant'){
+   const contextStamp=JSON.stringify(m.contextInfo);if(c.contextStamp!==contextStamp){c.contextStamp=contextStamp;c.contextInfo.replaceChildren();c.contextInfo.hidden=!m.contextInfo;if(m.contextInfo){const info=m.contextInfo;c.contextInfo.appendChild(el(c.body.ownerDocument,'summary','',`本次发送 · ${info.materials.length}份材料 · 历史${info.historyIncluded}轮`));for(const item of info.materials)c.contextInfo.appendChild(el(c.body.ownerDocument,'div','',`${item.id} · ${item.sources.join('、')} · ${item.origin==='current'?'本轮':'历史'}${item.kind==='image'?' · 图片':' · '+item.chars.toLocaleString()+'字符'}`));c.contextInfo.appendChild(el(c.body.ownerDocument,'div','',`文本 ${info.textChars.toLocaleString()} / ${info.textLimit.toLocaleString()}字符 · 去重${info.deduplicated}处`));for(const note of info.notes)c.contextInfo.appendChild(el(c.body.ownerDocument,'div','jm-budget-note',note));}}
    const stamp=JSON.stringify(m.linkReports||[]);if(c.linkStamp!==stamp){c.linkStamp=stamp;c.linkInfo.replaceChildren();for(const report of m.linkReports||[]){const line=el(c.body.ownerDocument,'div','jm-link-report'+(report.ok?'':' is-error'),(report.ok?'已读取：':'未读取：')+(report.path||report.target)+' · '+report.note);c.linkInfo.appendChild(line);}
     for(const item of (m.attachments||[]).filter(a=>a.linkedPath))button(c.linkInfo,'查看资料 · '+item.name,()=>this.plugin.previewAttachment(item),'jm-file-chip');
    }return;
@@ -206,19 +236,28 @@ class ChatView extends ItemView{
   if(m.status==='streaming'&&!c.wasStreaming){c.thinking.open=!!m.deepThink;c.wasStreaming=true;}
   if(m.status!=='streaming'&&c.wasStreaming){c.thinking.open=false;c.wasStreaming=false;}
   c.status.textContent=m.status==='streaming'?(m.readingLinks?'正在读取链接资料…':m.content?'正在生成回答…':'正在思考…'):m.status==='done'?(m.bad?'已标记不满意 · 不参与后续自动上下文':m.warning||''):m.error||'生成未完成';
+  if(m.storageError)c.status.textContent='对话保存失败：'+m.storageError;
   c.remove.disabled=this.plugin.busy;for(const b of c.body.querySelectorAll('[data-jm-block-insert]'))b.disabled=m.status!=='done';
   const ready=m.status==='done';c.follow.disabled=!ready;c.replace.disabled=!ready||!m.reference?.from;c.insert.disabled=!ready;c.read.disabled=!m.content;c.bad.disabled=!ready;const badLabel=m.bad?'取消不满意':'不满意';if(c.bad.getAttribute('aria-label')!==badLabel){setTooltip(c.bad,badLabel);c.bad.setAttribute('aria-label',badLabel);}c.bad.setAttribute('aria-pressed',String(!!m.bad));c.bad.classList.toggle('is-active',!!m.bad);c.retry.disabled=this.plugin.busy;c.retry.hidden=m.status==='streaming';
  }
  renderReferences(){
   const p=this.plugin,d=this.root.ownerDocument,draft=p.draft();this.references.replaceChildren();this.attachments.replaceChildren();
+  if(draft.wholeNote){const choice=draft.wholeNote,card=el(d,'div','jm-whole-note-chip');card.appendChild(el(d,'span','',`${choice.sectionKey?'章节':'全文'} · ${choice.sectionLabel||choice.filePath.split('/').pop()}`));button(card,'×',()=>{draft.wholeNote=null;p.save();p.notify('draft');},'jm-subtle').setAttribute('aria-label','移除全文引用');this.references.appendChild(card);}
   for(const [key,label]of [['reference','引用'],['followup','追问']])if(draft[key]?.text){
    const card=el(d,'div','jm-reference-card');card.title=label+(draft[key].filePath?' · '+draft[key].filePath:'')+'\n'+draft[key].text;
    card.appendChild(el(d,'span','jm-reference-text',label+'：'+draft[key].text.replace(/\s+/g,' ')));
    const remove=button(card,'移除',()=>{draft[key]=null;if(key==='reference')p.lastSelection='';p.save();p.notify('draft');},'jm-subtle');remove.setAttribute('aria-label','移除'+label);this.references.appendChild(card);
   }
   for(const a of draft.attachments||[]){const card=el(d,'div','jm-attachment');if(a.kind==='image'){const img=el(d,'img');img.alt=a.name;p.attachments.preview(a,d).then(url=>{if(card.isConnected)img.src=url;}).catch(()=>{});card.appendChild(img);}const info=el(d,'span','',a.name);info.title=a.note||a.name;card.appendChild(info);button(card,'×',()=>{draft.attachments=draft.attachments.filter(x=>x.id!==a.id);p.save();p.notify('attachments');},'jm-subtle');this.attachments.appendChild(card);}
+  this.renderMaterials();
  }
- updateSend(){if(!this.sendButton)return;this.sendButton.textContent=this.plugin.busy?'停止 ■':'发送 ↑';this.sendButton.disabled=!!this.adding||!!this.plugin.switchingTopic||(!this.plugin.busy&&!this.input.value.trim()&&!(this.plugin.draft().attachments||[]).length&&!this.plugin.draft().reference?.text&&!this.plugin.draft().followup?.text);}
+ renderMaterials(){
+  const draft=this.plugin.draft(),d=this.root.ownerDocument,items=[];
+  if(draft.wholeNote)items.push((draft.wholeNote.sectionKey?'章节：':'全文：')+draft.wholeNote.filePath+'（发送时读取最新内容）');if(draft.reference?.text)items.push('选区：'+draft.reference.filePath);if(draft.followup?.text)items.push('追问引用');for(const a of draft.attachments||[])items.push('附件：'+a.name);
+  for(const link of extractLinks([draft.text,draft.reference?.text].filter(Boolean).join('\n')))items.push((link.mention?'@文件：':'内部链接：')+link.target);
+  const unique=[...new Set(items)];this.materials.hidden=!unique.length;this.materials.replaceChildren();this.materials.appendChild(el(d,'summary','',`本次引用 · ${unique.length}项`));for(const label of unique)this.materials.appendChild(el(d,'div','',label));if(unique.length)this.materials.appendChild(el(d,'div','jm-materials-hint','内部链接在发送时解析；实际发送材料与历史取舍可在本轮消息中查看。'));
+ }
+ updateSend(){if(!this.sendButton)return;this.sendButton.textContent=this.plugin.busy?'停止 ■':this.plugin.preparingSend?'读取中…':'发送 ↑';this.sendButton.disabled=!!this.adding||!!this.plugin.switchingTopic||!!this.plugin.preparingSend||(!this.plugin.busy&&!this.input.value.trim()&&!(this.plugin.draft().attachments||[]).length&&!this.plugin.draft().wholeNote&&!this.plugin.draft().reference?.text&&!this.plugin.draft().followup?.text);}
  resizeInput(){this.input.style.height='auto';const line=parseFloat(this.root.ownerDocument.defaultView.getComputedStyle(this.input).lineHeight)||22;this.input.style.height=Math.max(line*3+20,Math.min(this.input.scrollHeight,line*6+20))+'px';}
  syncScrollState(){if(!this.list||this.closed)return;this.atBottom=this.list.scrollHeight-this.list.scrollTop-this.list.clientHeight<=8;this.scrollButton.hidden=this.atBottom;}
  scrollBottom(){if(this.closed)return;if(!this.atBottom){this.syncScrollState();return;}this.root?.ownerDocument.defaultView.requestAnimationFrame(()=>{if(this.closed||!this.atBottom)return;this.list.scrollTop=this.list.scrollHeight;this.syncScrollState();});}
@@ -251,4 +290,4 @@ class AISettings extends PluginSettingTab{
   const footer=c.createDiv({cls:'jm-settings-footer'});footer.setText(`笔答 · NoteReply · v${p.version||p.manifest.version} · 设置保存在插件配置中 · 对话保存在 NoteReply 目录`);
  }
 }
-module.exports={VIEW_TYPE,READING_VIEW_TYPE,ChatView,ReadingView,AISettings,ConfirmModal,RenameTopicModal,button,el};
+module.exports={VIEW_TYPE,READING_VIEW_TYPE,ChatView,ReadingView,AISettings,ConfirmModal,RenameTopicModal,ReplacementModal,SectionModal,button,el};

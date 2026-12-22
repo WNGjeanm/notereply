@@ -20,8 +20,9 @@ test('missing or mismatched attachments stop migration before touching legacy se
 test('interrupted migration resumes matching source, and never overwrites a different source',async()=>{
  const {plugin,adapter,legacy}=fixture();const write=adapter.write.bind(adapter);let fail=true;adapter.write=async(p,t)=>{if(fail&&p==='NoteReply/topics/two.json.pending')throw Error('模拟断电');return write(p,t);};await assert.rejects(()=>new TopicStore(plugin).open(legacy),/断电/);assert.equal(plugin.saved,null);fail=false;await new TopicStore(plugin).open(legacy);assert(plugin.saved.storage);await assert.rejects(()=>new TopicStore(plugin).open({...legacy,activeTopicId:'two'}),/不同版本/);
 });
-test('synced changes are preserved and failed file replacement restores last good data',async()=>{
- const {plugin,adapter,legacy}=fixture(),store=new TopicStore(plugin),data=await store.open(legacy);data.topics[0].draft.text='第一次';await store.save(data,['one']);const path='NoteReply/topics/one.json',good=await adapter.read(path),rename=adapter.rename.bind(adapter);adapter.rename=async(a,b)=>{if(b===path)throw Error('模拟写入失败');return rename(a,b);};data.topics[0].draft.text='第二次';await assert.rejects(()=>store.save(data,['one']),/失败/);assert.equal(await adapter.read(path),good);adapter.rename=rename;adapter.entries.set(path,good+' ');await assert.rejects(()=>store.save(data,['one']),/其他设备/);assert.equal(await adapter.read(path),good+' ');
+test('competing field changes are preserved and failed target write retains last good data',async()=>{
+ const {plugin,adapter,legacy}=fixture(),store=new TopicStore(plugin),data=await store.open(legacy);data.topics[0].draft.text='第一次';await store.save(data,['one']);const path='NoteReply/topics/one.json',good=await adapter.read(path),write=adapter.write.bind(adapter);adapter.write=async(p,t)=>{if(p===path)throw Error('模拟写入失败');return write(p,t);};data.topics[0].draft.text='第二次';await assert.rejects(()=>store.save(data,['one']),/失败/);assert.equal(await adapter.read(path),good);adapter.write=write;const remote=JSON.parse(good);remote.draft.text='不同的同步草稿';const remoteText=JSON.stringify(remote);adapter.entries.set(path,remoteText);await assert.rejects(()=>store.save(data,['one']),/磁盘记录/);assert.equal(await adapter.read(path),remoteText);
+ const copies=(await adapter.list('NoteReply/conflicts')).files;await assert.rejects(()=>store.save(data,['one']),/磁盘记录/);assert.deepEqual((await adapter.list('NoteReply/conflicts')).files,copies,'Repeated retries do not multiply identical conflict copies');
 });
 test('corrupt primary topic is restored from last verified previous copy without creating an empty thread',async()=>{
  const {plugin,adapter,legacy}=fixture(),store=new TopicStore(plugin),data=await store.open(legacy);data.topics[0].draft.text='第二版';await store.save(data,['one']);adapter.entries.set('NoteReply/topics/one.json','{损坏');const reopened=await new TopicStore(plugin).open(plugin.saved);assert.equal(reopened.topics[0].draft.text,'草稿');assert.equal(reopened.topics[0].messages.length,2);
@@ -32,4 +33,39 @@ test('a missing index is rebuilt from real topic files; an orphaned complete top
 });
 test('failed settings commit leaves legacy attachments intact and resumes safely after retry',async()=>{
  const {plugin,adapter,legacy}=fixture();plugin.saveData=async()=>{throw Error('配置不可写');};await assert.rejects(()=>new TopicStore(plugin).open(legacy),/不可写/);assert(await adapter.exists('.obsidian/plugins/test/attachments/image.img'));plugin.saveData=async data=>{plugin.saved=structuredClone(data);};await new TopicStore(plugin).open(legacy);assert.equal(plugin.saved.schemaVersion,2);assert(!await adapter.exists('.obsidian/plugins/test/attachments'));
+});
+
+test('formatting-only sync changes are not conflicts and target writes never remove or rename the live file',async()=>{
+ const {plugin,adapter,legacy}=fixture(),store=new TopicStore(plugin),data=await store.open(legacy),path='NoteReply/topics/one.json';
+ const target=JSON.parse(await adapter.read(path));adapter.entries.set(path,JSON.stringify(Object.fromEntries(Object.entries(target).reverse()),null,2));
+ const remove=adapter.remove.bind(adapter),rename=adapter.rename.bind(adapter);adapter.remove=async p=>{assert.notEqual(p,path);return remove(p);};adapter.rename=async(a,b)=>{assert.notEqual(b,path);return rename(a,b);};
+ data.topics[0].draft.text='仍能保存';await store.save(data,['one']);assert.equal(JSON.parse(await adapter.read(path)).draft.text,'仍能保存');
+});
+test('independent synced draft and local messages merge without losing live message references',async()=>{
+ const {plugin,adapter,legacy}=fixture(),store=new TopicStore(plugin),data=await store.open(legacy),path='NoteReply/topics/one.json';
+ const remote=JSON.parse(await adapter.read(path));remote.draft.text='同步来的草稿';adapter.entries.set(path,JSON.stringify(remote));
+ const message={id:'new-answer',role:'assistant',content:'新回答'};data.topics[0].messages.push(message);await store.save(data,['one']);
+ assert.equal(data.topics[0].draft.text,'同步来的草稿');assert.equal(data.topics[0].messages.at(-1),message);assert.deepEqual(JSON.parse(await adapter.read(path)),JSON.parse(JSON.stringify(data.topics[0])));
+});
+test('sync clients conflict filenames cannot break startup and are never mistaken for another topic',async()=>{
+ const {plugin,adapter,legacy}=fixture();await new TopicStore(plugin).open(legacy);const raw=await adapter.read('NoteReply/topics/one.json');
+ adapter.entries.set('NoteReply/topics/one-冲突-Win11.json',raw);adapter.entries.set('NoteReply/topics/one-conflict-Win11.json',raw);
+ const data=await new TopicStore(plugin).open(plugin.saved);assert.equal(data.topics.length,2);assert.equal(await adapter.read('NoteReply/topics/one-冲突-Win11.json'),raw);
+});
+test('external change during staged write is preserved, even before replacing the target',async()=>{
+ const {plugin,adapter,legacy}=fixture(),store=new TopicStore(plugin),data=await store.open(legacy),path='NoteReply/topics/one.json';
+ const remote=JSON.parse(await adapter.read(path));remote.draft.text='在暂存期间到达的同步记录';const raw=JSON.stringify(remote),write=adapter.write.bind(adapter);
+ adapter.write=async(p,t)=>{await write(p,t);if(p===path+'.pending')adapter.entries.set(path,raw);};data.topics[0].draft.text='本地新草稿';await assert.rejects(()=>store.save(data,['one']),/磁盘记录/);assert.equal(await adapter.read(path),raw);
+});
+test('typing while an independent sync merge is staged remains in memory and is saved on the queued flush',async()=>{
+ const {plugin,adapter,legacy}=fixture(),store=new TopicStore(plugin),data=await store.open(legacy),path='NoteReply/topics/one.json';
+ const remote=JSON.parse(await adapter.read(path));remote.title='远端名称';adapter.entries.set(path,JSON.stringify(remote));const write=adapter.write.bind(adapter);let changed=false;
+ adapter.write=async(p,t)=>{await write(p,t);if(p===path+'.pending'&&!changed){changed=true;data.topics[0].draft.text='暂存期间继续输入';}};data.topics[0].draft.text='刚开始输入';await store.save(data,['one']);assert.equal(data.topics[0].draft.text,'暂存期间继续输入');assert.equal(data.topics[0].title,'远端名称');await store.save(data,[]);assert.equal(JSON.parse(await adapter.read(path)).draft.text,'暂存期间继续输入');
+});
+
+test('edits arriving during a synced merge of the same field remain dirty and recoverable',async()=>{
+ const {plugin,adapter,legacy}=fixture(),store=new TopicStore(plugin),data=await store.open(legacy),path='NoteReply/topics/one.json';
+ const remote=JSON.parse(await adapter.read(path));remote.draft.text='同步草稿';adapter.entries.set(path,JSON.stringify(remote));const write=adapter.write.bind(adapter);let changed=false;
+ adapter.write=async(p,t)=>{await write(p,t);if(p===path+'.pending'&&!changed){changed=true;data.topics[0].draft.text='保存途中输入';}};
+ data.topics[0].title='本地标题';await assert.rejects(()=>store.save(data,['one']),/磁盘记录/);assert(store.dirty.has('one'));assert.equal(data.topics[0].draft.text,'保存途中输入');const copies=(await adapter.list('NoteReply/conflicts')).files;assert(copies.some(p=>JSON.parse(adapter.entries.get(p)).draft.text==='保存途中输入'));
 });

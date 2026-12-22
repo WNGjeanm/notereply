@@ -25,7 +25,7 @@ async function resolveMessageLinks(plugin,user,doc,signal){
  const app=plugin.app,source=user.reference?.filePath||user.sourcePath||'',queue=extractLinks([user.content,user.reference?.text].filter(Boolean).join('\n')).map(link=>({...link,source,depth:0}));
  user.attachments=user.attachments.filter(a=>!a.linkedPath);user.linkReports=[];if(!queue.length){user.linkResolutionDone=true;return;}
  if(!doc?.defaultView?.DOMParser)throw new Error('无法初始化链接读取，请重新打开对话面板。');
- const visited=new Set();let count=0,total=0;
+ const visited=new Set(user.reference?.mode==='full'?[user.reference.filePath+'#']:[]);let count=0,total=0;
  const abort=()=>{if(signal?.aborted)throw Object.assign(new Error('已停止读取链接'),{name:'AbortError'});};
  for(const link of queue){
   abort();const target=link.mention?{path:link.target,subpath:''}:splitTarget(link.target);let file;
